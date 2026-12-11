@@ -1102,6 +1102,84 @@ use pacific_surfliner_website::fetch_pacific_surfliner_advisories;
 mod tests {
     use super::*;
 
+    // The schedule fixer writes blank extension fields for synthesized trips.
+    // TicketingType is a non-optional enum: an absent column defaults to 0,
+    // but an empty cell fails deserialization. Preserve that default explicitly.
+    fn normalize_ticketing_type(data: &[u8]) -> Vec<u8> {
+        let mut reader = csv::Reader::from_reader(data);
+        let headers = reader.headers().unwrap().clone();
+        let Some(index) = headers.iter().position(|name| name == "ticketing_type") else {
+            return data.to_vec();
+        };
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        writer.write_record(&headers).unwrap();
+        for row in reader.records() {
+            let row = row.unwrap();
+            writer
+                .write_record(row.iter().enumerate().map(|(i, value)| {
+                    if i == index && value.is_empty() {
+                        "0"
+                    } else {
+                        value
+                    }
+                }))
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    fn normalize_schedule(bytes: &[u8]) -> Vec<u8> {
+        use std::io::{Cursor, Read, Write};
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().to_owned();
+            if entry.is_dir() {
+                output.add_directory(name, options).unwrap();
+                continue;
+            }
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if matches!(name.rsplit('/').next(), Some("trips.txt" | "stop_times.txt")) {
+                data = normalize_ticketing_type(&data);
+            }
+            output.start_file(name, options).unwrap();
+            output.write_all(&data).unwrap();
+        }
+        output.finish().unwrap().into_inner()
+    }
+
+    async fn load_fixed_schedule(client: &reqwest::Client) -> Gtfs {
+        let bytes = if let Some(path) = std::env::var_os("AMTRAK_FIXED_GTFS_PATH") {
+            std::fs::read(path).unwrap()
+        } else {
+            let url = std::env::var("AMTRAK_FIXED_GTFS_URL").unwrap_or_else(|_| {
+                "https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip".into()
+            });
+            client.get(url).send().await.unwrap().error_for_status().unwrap()
+                .bytes().await.unwrap().to_vec()
+        };
+        Gtfs::from_reader(std::io::Cursor::new(normalize_schedule(&bytes))).unwrap()
+    }
+
+    #[test]
+    fn blank_ticketing_type_uses_parser_default() {
+        let input = b"trip_id,direction_id,ticketing_type,trip_headsign\na,,,\"San Diego, CA\"\nb,1,1,Los Angeles\nc,0,0,Goleta\n";
+        let normalized = normalize_ticketing_type(input);
+        let mut reader = csv::Reader::from_reader(normalized.as_slice());
+        let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+        assert_eq!(&rows[0][0], "a");
+        assert_eq!(&rows[0][1], "");
+        assert_eq!(&rows[0][2], "0");
+        assert_eq!(&rows[0][3], "San Diego, CA");
+        assert_eq!(&rows[1][2], "1");
+        assert_eq!(&rows[2][2], "0");
+        let without_ticketing = b"trip_id,direction_id\na,\n";
+        assert_eq!(normalize_ticketing_type(without_ticketing), without_ticketing);
+    }
+
     #[tokio::test]
     async fn test_amtrak() {
         let client = reqwest::ClientBuilder::new()
@@ -1113,9 +1191,7 @@ mod tests {
 
         println!("download and process amtrak gtfs file");
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-            .await
-            .unwrap();
+        let gtfs = load_fixed_schedule(&client).await;
 
         println!("amtrak download finished");
 
@@ -1157,9 +1233,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-            .await
-            .unwrap();
+        let gtfs = load_fixed_schedule(&client).await;
 
         let amtrak_results = fetch_amtrak_gtfs_rt(&gtfs, &client).await.unwrap();
 

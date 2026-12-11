@@ -6,6 +6,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  AMTRAK_FIXED_GTFS_PATH: /tmp/amtrak-gtfs-noshapes-fixed.zip
   AMTRAK_FIXED_GTFS_URL: https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip
 
 jobs:
