@@ -6,19 +6,24 @@
 //!
 //!A valid Amtrak GTFS structure must be passed into the function to work.
 //!
-//!Here's an example of some working code!
-//!```rust
+//! Example using a local, valid Amtrak GTFS ZIP archive. This example is
+//! compile-tested without contacting live services; the integration tests
+//! exercise the live feed separately.
+//!
+//! With gtfs-structures 0.52, any blank `ticketing_type` cells in
+//! `trips.txt` or `stop_times.txt` must be normalized to `0` before loading.
+//! Pass the path to the validated archive as the first command-line argument.
+//! ```no_run
 //!extern crate amtrak_gtfs_rt;
 //!
 //!use prost::Message;
 //!use gtfs_structures::Gtfs;
 //!use amtrak_gtfs_rt::fetch_amtrak_gtfs_rt;
-
+//!
 //!#[tokio::main]
 //!async fn main() {
-//!    let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-//!    .await
-//!    .unwrap();
+//!    let path = std::env::args_os().nth(1).expect("path to Amtrak GTFS ZIP");
+//!    let gtfs = Gtfs::from_reader(std::fs::File::open(path).unwrap()).unwrap();
 //!
 //!    let client = reqwest::Client::new();
 //!    let amtrak_gtfs_rt = fetch_amtrak_gtfs_rt(&gtfs, &client).await.unwrap();
@@ -242,39 +247,6 @@ fn match_scheduled_trip(
         if trimmed.is_empty() { "0" } else { trimmed }
     }
 
-    fn runs_on(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
-        if let Some(exceptions) = gtfs.calendar_dates.get(service_id) {
-            if let Some(exception) = exceptions
-                .iter()
-                .rev()
-                .find(|entry| entry.date.to_string() == day.to_string())
-            {
-                return exception.exception_type == gtfs_structures::Exception::Added;
-            }
-        }
-        let Some(calendar) = gtfs.calendar.get(service_id) else {
-            return false;
-        };
-        let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        if day < first || day > last {
-            return false;
-        }
-        match day.weekday() {
-            Weekday::Monday => calendar.monday,
-            Weekday::Tuesday => calendar.tuesday,
-            Weekday::Wednesday => calendar.wednesday,
-            Weekday::Thursday => calendar.thursday,
-            Weekday::Friday => calendar.friday,
-            Weekday::Saturday => calendar.saturday,
-            Weekday::Sunday => calendar.sunday,
-        }
-    }
-
     let number = normalized(train_number);
     let mut candidates: Vec<_> = gtfs
         .trips
@@ -290,7 +262,7 @@ fn match_scheduled_trip(
         .collect();
 
     // Multiple scheduled variants require an exact Eastern service-date match.
-    candidates.retain(|trip| runs_on(gtfs, &trip.service_id, service_date));
+    candidates.retain(|trip| runs_on_service_day(gtfs, &trip.service_id, service_date));
     if candidates.len() == 1 {
         Some(candidates[0].id.clone())
     } else {
@@ -422,11 +394,16 @@ fn match_scheduled_departure(
 }
 
 fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
+    // gtfs-structures 0.52 still uses Jiff 0.2; the rest of this crate uses 1.x.
+    // Compare civil date components across that boundary without allocating strings.
+    let day_key = (day.year(), day.month(), day.day());
     if let Some(exceptions) = gtfs.calendar_dates.get(service_id) {
         if let Some(exception) = exceptions
             .iter()
             .rev()
-            .find(|entry| entry.date.to_string() == day.to_string())
+            .find(|entry| {
+                (entry.date.year(), entry.date.month(), entry.date.day()) == day_key
+            })
         {
             return exception.exception_type == gtfs_structures::Exception::Added;
         }
@@ -434,13 +411,17 @@ fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
     let Some(calendar) = gtfs.calendar.get(service_id) else {
         return false;
     };
-    let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    if day < first || day > last {
+    let first = (
+        calendar.start_date.year(),
+        calendar.start_date.month(),
+        calendar.start_date.day(),
+    );
+    let last = (
+        calendar.end_date.year(),
+        calendar.end_date.month(),
+        calendar.end_date.day(),
+    );
+    if day_key < first || day_key > last {
         return false;
     }
     match day.weekday() {
@@ -1126,6 +1107,84 @@ use pacific_surfliner_website::fetch_pacific_surfliner_advisories;
 mod tests {
     use super::*;
 
+    // The schedule fixer writes blank extension fields for synthesized trips.
+    // TicketingType is a non-optional enum: an absent column defaults to 0,
+    // but an empty cell fails deserialization. Preserve that default explicitly.
+    fn normalize_ticketing_type(data: &[u8]) -> Vec<u8> {
+        let mut reader = csv::Reader::from_reader(data);
+        let headers = reader.headers().unwrap().clone();
+        let Some(index) = headers.iter().position(|name| name == "ticketing_type") else {
+            return data.to_vec();
+        };
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        writer.write_record(&headers).unwrap();
+        for row in reader.records() {
+            let row = row.unwrap();
+            writer
+                .write_record(row.iter().enumerate().map(|(i, value)| {
+                    if i == index && value.is_empty() {
+                        "0"
+                    } else {
+                        value
+                    }
+                }))
+                .unwrap();
+        }
+        writer.into_inner().unwrap()
+    }
+
+    fn normalize_schedule(bytes: &[u8]) -> Vec<u8> {
+        use std::io::{Cursor, Read, Write};
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let mut output = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for index in 0..archive.len() {
+            let mut entry = archive.by_index(index).unwrap();
+            let name = entry.name().to_owned();
+            if entry.is_dir() {
+                output.add_directory(name, options).unwrap();
+                continue;
+            }
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            if matches!(name.rsplit('/').next(), Some("trips.txt" | "stop_times.txt")) {
+                data = normalize_ticketing_type(&data);
+            }
+            output.start_file(name, options).unwrap();
+            output.write_all(&data).unwrap();
+        }
+        output.finish().unwrap().into_inner()
+    }
+
+    async fn load_fixed_schedule(client: &reqwest::Client) -> Gtfs {
+        let bytes = if let Some(path) = std::env::var_os("AMTRAK_FIXED_GTFS_PATH") {
+            std::fs::read(path).unwrap()
+        } else {
+            let url = std::env::var("AMTRAK_FIXED_GTFS_URL").unwrap_or_else(|_| {
+                "https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip".into()
+            });
+            client.get(url).send().await.unwrap().error_for_status().unwrap()
+                .bytes().await.unwrap().to_vec()
+        };
+        Gtfs::from_reader(std::io::Cursor::new(normalize_schedule(&bytes))).unwrap()
+    }
+
+    #[test]
+    fn blank_ticketing_type_uses_parser_default() {
+        let input = b"trip_id,direction_id,ticketing_type,trip_headsign\na,,,\"San Diego, CA\"\nb,1,1,Los Angeles\nc,0,0,Goleta\n";
+        let normalized = normalize_ticketing_type(input);
+        let mut reader = csv::Reader::from_reader(normalized.as_slice());
+        let rows: Vec<_> = reader.records().map(Result::unwrap).collect();
+        assert_eq!(&rows[0][0], "a");
+        assert_eq!(&rows[0][1], "");
+        assert_eq!(&rows[0][2], "0");
+        assert_eq!(&rows[0][3], "San Diego, CA");
+        assert_eq!(&rows[1][2], "1");
+        assert_eq!(&rows[2][2], "0");
+        let without_ticketing = b"trip_id,direction_id\na,\n";
+        assert_eq!(normalize_ticketing_type(without_ticketing), without_ticketing);
+    }
+
     #[tokio::test]
     async fn test_amtrak() {
         let client = reqwest::ClientBuilder::new()
@@ -1137,9 +1196,7 @@ mod tests {
 
         println!("download and process amtrak gtfs file");
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-            .await
-            .unwrap();
+        let gtfs = load_fixed_schedule(&client).await;
 
         println!("amtrak download finished");
 
@@ -1181,9 +1238,7 @@ mod tests {
             .build()
             .unwrap();
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-            .await
-            .unwrap();
+        let gtfs = load_fixed_schedule(&client).await;
 
         let amtrak_results = fetch_amtrak_gtfs_rt(&gtfs, &client).await.unwrap();
 
@@ -1617,6 +1672,53 @@ mod tests {
             Some("train-595-sun".to_string()),
             "This is the wrong trip when local Pacific dates are used"
         );
+    }
+
+    #[test]
+    fn service_calendar_dates_match_across_jiff_versions() {
+        let mut gtfs = Gtfs::default();
+        let service = "weekday-service";
+        gtfs.calendar.insert(
+            service.into(),
+            gtfs_structures::Calendar {
+                id: service.into(),
+                monday: true,
+                tuesday: true,
+                wednesday: true,
+                thursday: true,
+                friday: true,
+                saturday: false,
+                sunday: false,
+                start_date: "2026-11-16".parse().unwrap(),
+                end_date: "2026-11-23".parse().unwrap(),
+            },
+        );
+        let runs = |gtfs: &Gtfs, day| {
+            runs_on_service_day(gtfs, service, jiff::civil::date(2026, 11, day))
+        };
+        assert!(!runs(&gtfs, 13));
+        assert!(runs(&gtfs, 16));
+        assert!(!runs(&gtfs, 21));
+        assert!(runs(&gtfs, 23));
+        assert!(!runs(&gtfs, 24));
+
+        gtfs.calendar_dates.insert(
+            service.into(),
+            vec![
+                gtfs_structures::CalendarDate {
+                    service_id: service.into(),
+                    date: "2026-11-16".parse().unwrap(),
+                    exception_type: gtfs_structures::Exception::Deleted,
+                },
+                gtfs_structures::CalendarDate {
+                    service_id: service.into(),
+                    date: "2026-11-24".parse().unwrap(),
+                    exception_type: gtfs_structures::Exception::Added,
+                },
+            ],
+        );
+        assert!(!runs(&gtfs, 16));
+        assert!(runs(&gtfs, 24));
     }
 
     #[test]
