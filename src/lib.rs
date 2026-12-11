@@ -389,11 +389,16 @@ fn match_scheduled_departure(
 }
 
 fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
+    // gtfs-structures 0.52 still uses Jiff 0.2; the rest of this crate uses 1.x.
+    // Compare civil date components across that boundary without allocating strings.
+    let day_key = (day.year(), day.month(), day.day());
     if let Some(exceptions) = gtfs.calendar_dates.get(service_id) {
         if let Some(exception) = exceptions
             .iter()
             .rev()
-            .find(|entry| entry.date == day)
+            .find(|entry| {
+                (entry.date.year(), entry.date.month(), entry.date.day()) == day_key
+            })
         {
             return exception.exception_type == gtfs_structures::Exception::Added;
         }
@@ -401,7 +406,17 @@ fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
     let Some(calendar) = gtfs.calendar.get(service_id) else {
         return false;
     };
-    if day < calendar.start_date || day > calendar.end_date {
+    let first = (
+        calendar.start_date.year(),
+        calendar.start_date.month(),
+        calendar.start_date.day(),
+    );
+    let last = (
+        calendar.end_date.year(),
+        calendar.end_date.month(),
+        calendar.end_date.day(),
+    );
+    if day_key < first || day_key > last {
         return false;
     }
     match day.weekday() {
@@ -1578,6 +1593,53 @@ mod tests {
             Some("train-595-sun".to_string()),
             "This is the wrong trip when local Pacific dates are used"
         );
+    }
+
+    #[test]
+    fn service_calendar_dates_match_across_jiff_versions() {
+        let mut gtfs = Gtfs::default();
+        let service = "weekday-service";
+        gtfs.calendar.insert(
+            service.into(),
+            gtfs_structures::Calendar {
+                service_id: service.into(),
+                monday: true,
+                tuesday: true,
+                wednesday: true,
+                thursday: true,
+                friday: true,
+                saturday: false,
+                sunday: false,
+                start_date: "2026-11-16".parse().unwrap(),
+                end_date: "2026-11-23".parse().unwrap(),
+            },
+        );
+        let runs = |gtfs: &Gtfs, day| {
+            runs_on_service_day(gtfs, service, jiff::civil::date(2026, 11, day))
+        };
+        assert!(!runs(&gtfs, 13));
+        assert!(runs(&gtfs, 16));
+        assert!(!runs(&gtfs, 21));
+        assert!(runs(&gtfs, 23));
+        assert!(!runs(&gtfs, 24));
+
+        gtfs.calendar_dates.insert(
+            service.into(),
+            vec![
+                gtfs_structures::CalendarDate {
+                    service_id: service.into(),
+                    date: "2026-11-16".parse().unwrap(),
+                    exception_type: gtfs_structures::Exception::Deleted,
+                },
+                gtfs_structures::CalendarDate {
+                    service_id: service.into(),
+                    date: "2026-11-24".parse().unwrap(),
+                    exception_type: gtfs_structures::Exception::Added,
+                },
+            ],
+        );
+        assert!(!runs(&gtfs, 16));
+        assert!(runs(&gtfs, 24));
     }
 
     #[test]
