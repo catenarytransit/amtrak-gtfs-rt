@@ -1602,7 +1602,7 @@ mod tests {
         gtfs.calendar.insert(
             service.into(),
             gtfs_structures::Calendar {
-                service_id: service.into(),
+                id: service.into(),
                 monday: true,
                 tuesday: true,
                 wednesday: true,
