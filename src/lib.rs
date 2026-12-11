@@ -6,19 +6,24 @@
 //!
 //!A valid Amtrak GTFS structure must be passed into the function to work.
 //!
-//!Here's an example of some working code!
-//!```rust
+//! Example using a local, valid Amtrak GTFS ZIP archive. This example is
+//! compile-tested without contacting live services; the integration tests
+//! exercise the live feed separately.
+//!
+//! With gtfs-structures 0.52, any blank `ticketing_type` cells in
+//! `trips.txt` or `stop_times.txt` must be normalized to `0` before loading.
+//! Pass the path to the validated archive as the first command-line argument.
+//! ```no_run
 //!extern crate amtrak_gtfs_rt;
 //!
 //!use prost::Message;
 //!use gtfs_structures::Gtfs;
 //!use amtrak_gtfs_rt::fetch_amtrak_gtfs_rt;
-
+//!
 //!#[tokio::main]
 //!async fn main() {
-//!    let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
-//!    .await
-//!    .unwrap();
+//!    let path = std::env::args_os().nth(1).expect("path to Amtrak GTFS ZIP");
+//!    let gtfs = Gtfs::from_reader(std::fs::File::open(path).unwrap()).unwrap();
 //!
 //!    let client = reqwest::Client::new();
 //!    let amtrak_gtfs_rt = fetch_amtrak_gtfs_rt(&gtfs, &client).await.unwrap();
