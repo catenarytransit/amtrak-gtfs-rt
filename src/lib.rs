@@ -242,39 +242,6 @@ fn match_scheduled_trip(
         if trimmed.is_empty() { "0" } else { trimmed }
     }
 
-    fn runs_on(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
-        if let Some(exceptions) = gtfs.calendar_dates.get(service_id) {
-            if let Some(exception) = exceptions
-                .iter()
-                .rev()
-                .find(|entry| entry.date.to_string() == day.to_string())
-            {
-                return exception.exception_type == gtfs_structures::Exception::Added;
-            }
-        }
-        let Some(calendar) = gtfs.calendar.get(service_id) else {
-            return false;
-        };
-        let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        if day < first || day > last {
-            return false;
-        }
-        match day.weekday() {
-            Weekday::Monday => calendar.monday,
-            Weekday::Tuesday => calendar.tuesday,
-            Weekday::Wednesday => calendar.wednesday,
-            Weekday::Thursday => calendar.thursday,
-            Weekday::Friday => calendar.friday,
-            Weekday::Saturday => calendar.saturday,
-            Weekday::Sunday => calendar.sunday,
-        }
-    }
-
     let number = normalized(train_number);
     let mut candidates: Vec<_> = gtfs
         .trips
@@ -290,7 +257,7 @@ fn match_scheduled_trip(
         .collect();
 
     // Multiple scheduled variants require an exact Eastern service-date match.
-    candidates.retain(|trip| runs_on(gtfs, &trip.service_id, service_date));
+    candidates.retain(|trip| runs_on_service_day(gtfs, &trip.service_id, service_date));
     if candidates.len() == 1 {
         Some(candidates[0].id.clone())
     } else {
@@ -426,7 +393,7 @@ fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
         if let Some(exception) = exceptions
             .iter()
             .rev()
-            .find(|entry| entry.date.to_string() == day.to_string())
+            .find(|entry| entry.date == day)
         {
             return exception.exception_type == gtfs_structures::Exception::Added;
         }
@@ -434,13 +401,7 @@ fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
     let Some(calendar) = gtfs.calendar.get(service_id) else {
         return false;
     };
-    let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    if day < first || day > last {
+    if day < calendar.start_date || day > calendar.end_date {
         return false;
     }
     match day.weekday() {
