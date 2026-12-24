@@ -1,0 +1,3 @@
+trip_id,arrival_time,departure_time,stop_id,stop_sequence
+overnight-785,25:15:00,25:15:00,LAX,1
+overnight-785,26:15:00,26:15:00,IRV,2

@@ -1,0 +1,2 @@
+service_id,date,exception_type
+night,20261225,2

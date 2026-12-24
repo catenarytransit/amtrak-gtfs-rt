@@ -4,19 +4,21 @@
 //!This software package decrypts the Amtrak track-a-train json data and performs lookups of trip information in the GTFS schedule to match each vehicle with it's route_id and trip_id.
 //!Pull requests are welcome!
 //!
-//!A valid Amtrak GTFS structure must be passed into the function to work.
+//!A valid Amtrak schedule loaded with `gtfs-rapide` must be passed into the function.
+//!Keep stop times enabled for trip matching; shapes are not needed.
 //!
 //!Here's an example of some working code!
-//!```rust
+//!```rust,no_run
 //!extern crate amtrak_gtfs_rt;
 //!
 //!use prost::Message;
-//!use gtfs_structures::Gtfs;
-//!use amtrak_gtfs_rt::fetch_amtrak_gtfs_rt;
+//!use amtrak_gtfs_rt::{fetch_amtrak_gtfs_rt, GtfsReader};
 
 //!#[tokio::main]
 //!async fn main() {
-//!    let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
+//!    let gtfs = GtfsReader::default()
+//!        .read_shapes(false)
+//!        .read_from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
 //!    .await
 //!    .unwrap();
 //!
@@ -43,7 +45,7 @@ mod timezone;
 use geojson::FeatureCollection;
 use gtfs_realtime::FeedEntity;
 use gtfs_realtime::FeedMessage;
-use gtfs_structures::Gtfs;
+pub use gtfs_rapide::{Gtfs, GtfsReader};
 use jiff::{
     Timestamp, ToSpan,
     civil::{Date, DateTime, Weekday},
@@ -247,21 +249,15 @@ fn match_scheduled_trip(
             if let Some(exception) = exceptions
                 .iter()
                 .rev()
-                .find(|entry| entry.date.to_string() == day.to_string())
+                .find(|entry| entry.date == day)
             {
-                return exception.exception_type == gtfs_structures::Exception::Added;
+                return exception.exception_type == gtfs_rapide::Exception::Added;
             }
         }
         let Some(calendar) = gtfs.calendar.get(service_id) else {
             return false;
         };
-        let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-            return false;
-        };
-        if day < first || day > last {
+        if day < calendar.start_date || day > calendar.end_date {
             return false;
         }
         match day.weekday() {
@@ -426,21 +422,15 @@ fn runs_on_service_day(gtfs: &Gtfs, service_id: &str, day: Date) -> bool {
         if let Some(exception) = exceptions
             .iter()
             .rev()
-            .find(|entry| entry.date.to_string() == day.to_string())
+            .find(|entry| entry.date == day)
         {
-            return exception.exception_type == gtfs_structures::Exception::Added;
+            return exception.exception_type == gtfs_rapide::Exception::Added;
         }
     }
     let Some(calendar) = gtfs.calendar.get(service_id) else {
         return false;
     };
-    let Ok(first) = calendar.start_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    let Ok(last) = calendar.end_date.to_string().parse::<Date>() else {
-        return false;
-    };
-    if day < first || day > last {
+    if day < calendar.start_date || day > calendar.end_date {
         return false;
     }
     match day.weekday() {
@@ -1137,7 +1127,9 @@ mod tests {
 
         println!("download and process amtrak gtfs file");
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
+        let gtfs = GtfsReader::default()
+            .read_shapes(false)
+            .read_from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
             .await
             .unwrap();
 
@@ -1181,7 +1173,9 @@ mod tests {
             .build()
             .unwrap();
 
-        let gtfs = Gtfs::from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
+        let gtfs = GtfsReader::default()
+            .read_shapes(false)
+            .read_from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
             .await
             .unwrap();
 
@@ -1206,6 +1200,46 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn rapide_reader_preserves_overnight_trip_matching_without_shapes() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/rapide");
+        let gtfs = GtfsReader::default()
+            .read_shapes(false)
+            .read_from_path(&fixture)
+            .unwrap();
+
+        assert!(gtfs.shapes.is_empty());
+        assert_eq!(gtfs.routes["PS"].long_name.as_deref(), Some("Pacific Surfliner"));
+        let trip = &gtfs.trips["overnight-785"];
+        assert_eq!(trip.stop_times.len(), 2);
+        assert_eq!(trip.stop_times[0].stop.id, "LAX");
+        assert_eq!(trip.stop_times[0].departure_time, Some(25 * 3600 + 15 * 60));
+
+        let service_day = jiff::civil::date(2026, 12, 24);
+        assert_eq!(
+            match_scheduled_trip(&gtfs, Some("PS"), "785", service_day).as_deref(),
+            Some("overnight-785")
+        );
+        assert_eq!(
+            match_scheduled_departure(
+                &gtfs,
+                Some("PS"),
+                "785",
+                "LAX",
+                "2026-12-25T06:15:00Z".parse().unwrap(),
+            ),
+            Some(("overnight-785".to_string(), service_day))
+        );
+        // An explicitly removed service day must not match, even with an
+        // otherwise identical timetable.
+        assert_eq!(
+            match_scheduled_trip(&gtfs, Some("PS"), "785", jiff::civil::date(2026, 12, 25)),
+            None
+        );
+    }
+
     #[test]
     fn scheduled_trip_matching_assigns_every_known_route_trip() {
         // Reproduces the bug where a route was populated but the trip was missing.
@@ -1214,7 +1248,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.trips.insert(
             "scheduled-595".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "scheduled-595".into(),
                 route_id: "PAC_SURF".into(),
                 service_id: "special".into(),
@@ -1224,7 +1258,7 @@ mod tests {
         );
         gtfs.trips.insert(
             "other-route".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "other-route".into(),
                 route_id: "OTHER".into(),
                 service_id: "special".into(),
@@ -1234,10 +1268,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "special".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "special".into(),
                 date: "2026-11-16".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
 
@@ -1260,7 +1294,7 @@ mod tests {
     fn checks_both_current_and_previous_gtfs_service_days() {
         use std::sync::Arc;
         let mut gtfs = Gtfs::default();
-        let lax = Arc::new(gtfs_structures::Stop {
+        let lax = Arc::new(gtfs_rapide::Stop {
             id: "LAX".into(),
             ..Default::default()
         });
@@ -1271,12 +1305,12 @@ mod tests {
         ] {
             gtfs.trips.insert(
                 id.into(),
-                gtfs_structures::Trip {
+                gtfs_rapide::Trip {
                     id: id.into(),
                     route_id: "SUNSET".into(),
                     service_id: service.into(),
                     trip_short_name: Some("2".into()),
-                    stop_times: vec![gtfs_structures::StopTime {
+                    stop_times: vec![gtfs_rapide::StopTime {
                         stop: lax.clone(),
                         departure_time: Some(seconds),
                         ..Default::default()
@@ -1288,10 +1322,10 @@ mod tests {
         for (service, day) in [("monday", "2026-11-16"), ("sunday", "2026-11-15")] {
             gtfs.calendar_dates.insert(
                 service.into(),
-                vec![gtfs_structures::CalendarDate {
+                vec![gtfs_rapide::CalendarDate {
                     service_id: service.into(),
                     date: day.parse().unwrap(),
-                    exception_type: gtfs_structures::Exception::Added,
+                    exception_type: gtfs_rapide::Exception::Added,
                 }],
             );
         }
@@ -1312,12 +1346,12 @@ mod tests {
         // Now only the current-day trip exists: verify same-day matching.
         gtfs.trips.insert(
             "current".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "current".into(),
                 route_id: "SUNSET".into(),
                 service_id: "monday".into(),
                 trip_short_name: Some("2".into()),
-                stop_times: vec![gtfs_structures::StopTime {
+                stop_times: vec![gtfs_rapide::StopTime {
                     stop: lax,
                     departure_time: Some(3600),
                     ..Default::default()
@@ -1337,7 +1371,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.routes.insert(
             "HARTFORD".into(),
-            gtfs_structures::Route {
+            gtfs_rapide::Route {
                 id: "HARTFORD".into(),
                 long_name: Some("Amtrak Hartford Line".into()),
                 ..Default::default()
@@ -1345,13 +1379,13 @@ mod tests {
         );
         gtfs.trips.insert(
             "hartford-scheduled".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "hartford-scheduled".into(),
                 route_id: "HARTFORD".into(),
                 service_id: "hartford-day".into(),
                 trip_short_name: Some("0475".into()),
-                stop_times: vec![gtfs_structures::StopTime {
-                    stop: Arc::new(gtfs_structures::Stop {
+                stop_times: vec![gtfs_rapide::StopTime {
+                    stop: Arc::new(gtfs_rapide::Stop {
                         id: "NHV".into(),
                         ..Default::default()
                     }),
@@ -1363,10 +1397,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "hartford-day".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "hartford-day".into(),
                 date: "2026-11-16".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
         let departure = origin_departure("11/16/2026 12:00:00 PM", 'E');
@@ -1389,7 +1423,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.routes.insert(
             "KEYSTONE".into(),
-            gtfs_structures::Route {
+            gtfs_rapide::Route {
                 id: "KEYSTONE".into(),
                 long_name: Some("Keystone Service".into()),
                 ..Default::default()
@@ -1397,13 +1431,13 @@ mod tests {
         );
         gtfs.trips.insert(
             "keystone-trip".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "keystone-trip".into(),
                 route_id: "KEYSTONE".into(),
                 service_id: "keystone-monday".into(),
                 trip_short_name: Some("0647".into()),
-                stop_times: vec![gtfs_structures::StopTime {
-                    stop: Arc::new(gtfs_structures::Stop {
+                stop_times: vec![gtfs_rapide::StopTime {
+                    stop: Arc::new(gtfs_rapide::Stop {
                         id: "NYP".into(),
                         ..Default::default()
                     }),
@@ -1415,10 +1449,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "keystone-monday".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "keystone-monday".into(),
                 date: "2026-11-16".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
         let departure = origin_departure("11/16/2026 2:11:00 PM", 'E');
@@ -1440,7 +1474,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.routes.insert(
             "VALLEY".into(),
-            gtfs_structures::Route {
+            gtfs_rapide::Route {
                 id: "VALLEY".into(),
                 long_name: Some("Amtrak Valley Flyer".into()),
                 ..Default::default()
@@ -1448,13 +1482,13 @@ mod tests {
         );
         gtfs.trips.insert(
             "valley-scheduled".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "valley-scheduled".into(),
                 route_id: "VALLEY".into(),
                 service_id: "valley-day".into(),
                 trip_short_name: Some("0486".into()),
-                stop_times: vec![gtfs_structures::StopTime {
-                    stop: Arc::new(gtfs_structures::Stop {
+                stop_times: vec![gtfs_rapide::StopTime {
+                    stop: Arc::new(gtfs_rapide::Stop {
                         id: "NHV".into(),
                         ..Default::default()
                     }),
@@ -1466,10 +1500,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "valley-day".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "valley-day".into(),
                 date: "2026-11-16".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
         let departure = origin_departure("11/16/2026 3:00:00 PM", 'E');
@@ -1493,8 +1527,8 @@ mod tests {
     fn match_origin_even_when_not_first_stop_time() {
         use std::sync::Arc;
         let mut gtfs = Gtfs::default();
-        let stop = |code: &str, seconds| gtfs_structures::StopTime {
-            stop: Arc::new(gtfs_structures::Stop {
+        let stop = |code: &str, seconds| gtfs_rapide::StopTime {
+            stop: Arc::new(gtfs_rapide::Stop {
                 id: code.into(),
                 ..Default::default()
             }),
@@ -1503,7 +1537,7 @@ mod tests {
         };
         gtfs.trips.insert(
             "sunset".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "sunset".into(),
                 route_id: "SUNSET".into(),
                 service_id: "sunday".into(),
@@ -1514,10 +1548,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "sunday".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "sunday".into(),
                 date: "2026-11-15".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
         let origin = origin_departure("11/15/2026 10:00:00 PM", 'P');
@@ -1533,13 +1567,13 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.trips.insert(
             "sunset-2-sunday".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "sunset-2-sunday".into(),
                 route_id: "SUNSET".into(),
                 service_id: "sunday".into(),
                 trip_short_name: Some("2".into()),
-                stop_times: vec![gtfs_structures::StopTime {
-                    stop: Arc::new(gtfs_structures::Stop {
+                stop_times: vec![gtfs_rapide::StopTime {
+                    stop: Arc::new(gtfs_rapide::Stop {
                         id: "LAX".into(),
                         ..Default::default()
                     }),
@@ -1551,10 +1585,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "sunday".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "sunday".into(),
                 date: "2026-11-15".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Added,
+                exception_type: gtfs_rapide::Exception::Added,
             }],
         );
         let origin = origin_departure("11/15/2026 10:00:00 PM", 'P');
@@ -1578,7 +1612,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.trips.insert(
             "train-595-sun".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "train-595-sun".into(),
                 route_id: "PAC_SURF".into(),
                 service_id: "sunday".into(),
@@ -1588,7 +1622,7 @@ mod tests {
         );
         gtfs.trips.insert(
             "train-595-mon".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "train-595-mon".into(),
                 route_id: "PAC_SURF".into(),
                 service_id: "monday".into(),
@@ -1599,10 +1633,10 @@ mod tests {
         for (service_id, date) in [("sunday", "2026-11-15"), ("monday", "2026-11-16")] {
             gtfs.calendar_dates.insert(
                 service_id.into(),
-                vec![gtfs_structures::CalendarDate {
+                vec![gtfs_rapide::CalendarDate {
                     service_id: service_id.into(),
                     date: date.parse().unwrap(),
-                    exception_type: gtfs_structures::Exception::Added,
+                    exception_type: gtfs_rapide::Exception::Added,
                 }],
             );
         }
@@ -1625,7 +1659,7 @@ mod tests {
         let mut gtfs = Gtfs::default();
         gtfs.trips.insert(
             "removed".into(),
-            gtfs_structures::Trip {
+            gtfs_rapide::Trip {
                 id: "removed".into(),
                 route_id: "R".into(),
                 service_id: "canceled".into(),
@@ -1635,10 +1669,10 @@ mod tests {
         );
         gtfs.calendar_dates.insert(
             "canceled".into(),
-            vec![gtfs_structures::CalendarDate {
+            vec![gtfs_rapide::CalendarDate {
                 service_id: "canceled".into(),
                 date: "2026-11-16".parse().unwrap(),
-                exception_type: gtfs_structures::Exception::Deleted,
+                exception_type: gtfs_rapide::Exception::Deleted,
             }],
         );
         assert!(match_scheduled_trip(&gtfs, Some("R"), "123", day).is_none());
@@ -1679,12 +1713,12 @@ mod tests {
         let mut routes = std::collections::HashMap::new();
         routes.insert(
             "PAC_SURF_ID".to_string(),
-            gtfs_structures::Route {
+            gtfs_rapide::Route {
                 id: "PAC_SURF_ID".to_string(),
                 long_name: Some("Pacific Surfliner".to_string()),
                 short_name: None,
                 desc: None,
-                route_type: gtfs_structures::RouteType::Rail,
+                route_type: gtfs_rapide::RouteType::Rail,
                 url: None,
                 ..Default::default()
             },

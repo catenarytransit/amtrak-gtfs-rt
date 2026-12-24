@@ -1,0 +1,3 @@
+stop_id,stop_name,stop_lat,stop_lon
+LAX,Los Angeles,34.056,-118.236
+IRV,Irvine,33.656,-117.733

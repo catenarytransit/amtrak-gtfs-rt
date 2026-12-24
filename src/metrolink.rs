@@ -270,7 +270,7 @@ mod tests {
             }
         }))
         .unwrap();
-        let gtfs = gtfs_structures::Gtfs::default();
+        let gtfs = gtfs_rapide::Gtfs::default();
         let baseline = crate::feature_to_gtfs_unified(
             &gtfs,
             &feature,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use gtfs_structures::{CalendarDate, Exception, Stop, StopTime, Trip};
+use gtfs_rapide::{CalendarDate, Exception, Stop, StopTime, Trip};
 use serde_json::json;
 
 use super::*;

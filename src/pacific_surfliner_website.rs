@@ -1,5 +1,5 @@
 use gtfs_realtime::FeedEntity;
-use gtfs_structures::Gtfs;
+use gtfs_rapide::Gtfs;
 use scraper::{Html, Selector};
 
 const ADVISORIES_URL: &str =
