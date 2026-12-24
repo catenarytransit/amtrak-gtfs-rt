@@ -1,7 +1,9 @@
 # amtrak-gtfs-rt
 Decrypts Amtrak's GTFS-RT
 
-A valid Amtrak GTFS structure must be passed into the function to work.
+Pass a valid Amtrak schedule loaded with `gtfs-rapide` to the conversion functions. Keep stop times enabled for trip matching; shapes are not used by the converter.
+
+**Migration:** the public schedule parameter is now `gtfs_rapide::Gtfs` (also re-exported as `amtrak_gtfs_rt::Gtfs`), rather than `gtfs_structures::Gtfs`. Downstream callers should use `gtfs-rapide = "0.0.2"` and load their schedule with `gtfs_rapide::GtfsReader`.
 
 Here's an example of some working code!
 
@@ -11,11 +13,13 @@ The latest version of prost should be used along with the `gtfs-realtime` crate 
 extern crate amtrak_gtfs_rt;
 
 use prost::Message;
-use gtfs_structures::Gtfs;
+use amtrak_gtfs_rt::GtfsReader;
 
 #[tokio::main]
 async fn main() {
-    let gtfs = Gtfs::from_url_async("https://content.amtrak.com/content/gtfs/GTFS.zip")
+    let gtfs = GtfsReader::default()
+        .read_shapes(false)
+        .read_from_url_async("https://github.com/catenarytransit/amtrak-schedule-fixer/releases/download/latest/amtrak-gtfs-noshapes-fixed.zip")
     .await
     .unwrap();
 
